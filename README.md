@@ -38,7 +38,7 @@ pi install npm:pi-task-dispatcher
 | Tool | Responsibility |
 | --- | --- |
 | `delegate_mechanical` | Execute prescribed work whose method and expected result are already known. |
-| `delegate_assistant` | Perform the user-requested work when no other worker role applies; the orchestrator does not perform that work directly. |
+| `delegate_assistant` | Perform bounded, self-contained work that benefits from delegation when no specialized worker role applies. |
 | `delegate_engineering` | Investigate or implement uncertain, cross-component, or technically intensive work. |
 | `delegate_designer` | Create or edit image assets and process image, video, or audio files with available tools. |
 | `delegate_control` | Apply one explicit manager decision to a paused delegation. |
@@ -48,10 +48,14 @@ Only one live delegation is currently permitted. A terminal delegation may be in
 
 ## Choosing a role
 
+First assess delegation eligibility: a bounded subtask must be transferable without losing material context, its result must be independently reviewable, and delegation must provide material benefit. Benefits can include specialization, bounded isolation or execution, and independent investigation or verification. The manager may work directly when conversation history, user intent, specialized terminology, unresolved design state, or manager-owned integration outweigh delegation benefits, unless another governing instruction requires delegation.
+
+Only after that gate passes, choose a worker role:
+
 | Role | Selection rule |
 | --- | --- |
 | Mechanic | The method and expected result are known; execute exact steps. |
-| Assistant | When no other worker role applies, use `delegate_assistant` for the user-requested work instead of having the orchestrator perform it directly. |
+| Assistant | When no specialized worker role applies, use `delegate_assistant` for the eligible subtask. |
 | Engineer | The cause, design, or implementation path is uncertain or spans components. |
 | Designer | The requested result is an image, video, audio, or related media asset or transformation. |
 

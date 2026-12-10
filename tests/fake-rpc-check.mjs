@@ -216,11 +216,21 @@ try {
 	assert(registeredTools.has("delegate_mechanical") && registeredTools.has("delegate_assistant"), "Expected every worker role to register.");
 	const schemaGuidance = registeredTools.get("delegate_mechanical").parameters.properties.tools.description;
 	assert.match(schemaGuidance, /codemode.*allowlist.*direct tool.*otherwise omit/i, "Schema guidance no longer describes the codemode delegation rule.");
-	for (const name of ["delegate_mechanical", "delegate_assistant", "delegate_engineering", "delegate_designer"]) {
+	// Check the actual registered metadata for the common eligibility gate and direct-work discretion.
+	const roleNames = ["delegate_mechanical", "delegate_assistant", "delegate_engineering", "delegate_designer"];
+	for (const name of roleNames) {
 		const delegate = registeredTools.get(name);
 		assert.equal(delegate.parameters.properties.tools.description, schemaGuidance, `${name} does not expose shared codemode guidance.`);
 		assert(delegate.promptGuidelines.includes(schemaGuidance), `${name} does not expose manager codemode guidance.`);
+		const guidance = delegate.promptGuidelines.join(" ");
+		assert.match(guidance, /without losing material context.*independently reviewed.*material benefit/i);
+		assert.match(guidance, /direct manager work remains permitted.*conversation history.*user intent.*specialized terminology.*unresolved design state.*manager-owned integration.*unless another governing instruction requires delegation/i);
+		for (const roleName of roleNames) assert(guidance.includes(roleName), `${name} guidance omits ${roleName}.`);
+		assert.doesNotMatch(guidance, /instead of performing it directly/i);
 	}
+	const assistant = registeredTools.get("delegate_assistant");
+	assert.match(assistant.promptGuidelines.join(" "), /only after the delegation eligibility gate passes and no specialized worker role applies/i);
+	assert.match(assistant.description, /bounded, self-contained work that benefits from delegation when no specialized worker role applies/i);
 	const theme = { fg(_color, text) { return text; }, bold(text) { return text; } };
 	let rendererInvalidations = 0;
 	const renderContext = { args: {}, state: {}, invalidate() { rendererInvalidations++; }, cwd: projectRoot };

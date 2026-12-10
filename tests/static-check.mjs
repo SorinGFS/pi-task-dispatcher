@@ -5,8 +5,9 @@
 import { readFile } from "node:fs/promises";
 
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-const [source, gateProbe, fakeRpcWorker] = await Promise.all([
+const [source, readme, gateProbe, fakeRpcWorker] = await Promise.all([
 	readFile(new URL("../extensions/task-dispatcher.ts", import.meta.url), "utf8"),
+	readFile(new URL("../README.md", import.meta.url), "utf8"),
 	readFile(new URL("./gate-probe.mjs", import.meta.url), "utf8"),
 	readFile(new URL("./fake-rpc-worker.mjs", import.meta.url), "utf8"),
 ]);
@@ -68,7 +69,21 @@ for (const required of [
 	if (!source.includes(required)) throw new Error(`Missing supervised-protocol marker: ${required}`);
 }
 
-if (packageJson.version !== "3.2.2") throw new Error(`Expected release version 3.2.2, found ${packageJson.version}`);
+// Keep the public selection policy aligned across prompt metadata and role documentation.
+for (const [name, text] of [["source", source], ["README", readme]]) {
+	for (const required of [/without losing material context/i, /independent(?:ly)? review/i, /material benefit/i, /conversation history.*user intent.*specialized terminology.*unresolved design state.*manager-owned integration/i, /unless another governing instruction requires delegation/i]) {
+		if (!required.test(text)) throw new Error(`${name} is missing delegation policy: ${required}`);
+	}
+	if (/instead of (?:having the orchestrator |)perform(?:ing)? (?:it|that work) directly|orchestrator does not perform (?:that |the )?work directly/i.test(text)) {
+		throw new Error(`${name} restores mandatory delegation fallback wording.`);
+	}
+}
+if (!source.includes("...DELEGATION_SELECTION_GUIDELINES") || !/only after the delegation eligibility gate passes and no specialized worker role applies/i.test(source)) {
+	throw new Error("Role tools must share the eligibility guidance and conditional assistant fallback.");
+}
+if (!/Only after that gate passes, choose a worker role/i.test(readme)) throw new Error("README must select a worker role after eligibility.");
+
+if (packageJson.version !== "3.3.0") throw new Error(`Expected release version 3.3.0, found ${packageJson.version}`);
 // Keep test-side RPC framing independent from readline's broader line-separator behavior.
 for (const [name, reader] of [["fake RPC worker", fakeRpcWorker], ["gate probe", gateProbe]]) {
 	if (reader.includes("node:readline")) throw new Error(`${name} still imports node:readline.`);

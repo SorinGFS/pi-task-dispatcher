@@ -310,7 +310,7 @@ Own only the supplied image, video, audio, or media-asset objective while the ca
 
 const ROLE_DESCRIPTIONS: Record<Role, string> = {
 	mechanic: "Start a supervised mechanical delegation for prescribed execution with a known method and result.",
-	assistant: "Start a supervised assistant delegation for a subtask you would otherwise perform directly, when no other worker role applies.",
+	assistant: "Start a supervised assistant delegation for bounded, self-contained work that benefits from delegation when no specialized worker role applies.",
 	engineer: "Start a supervised engineering delegation for uncertain, cross-component, or implementation-intensive work.",
 	designer: "Start a supervised media-design delegation for image generation or editing and command-line image, video, or audio processing.",
 };
@@ -335,6 +335,12 @@ const WorkloadSchema = Type.Object({
 	verificationUnits: Type.Integer({ minimum: 0, maximum: 16 }),
 	expectedLongRunningSeconds: Type.Integer({ minimum: 0, maximum: 3_600 }),
 });
+
+/** Apply the same delegation eligibility and manager-discretion policy to every worker role. */
+const DELEGATION_SELECTION_GUIDELINES = [
+	"Use delegate_mechanical, delegate_assistant, delegate_engineering, or delegate_designer only when the bounded subtask can be transferred without losing material context, its result can be independently reviewed, and delegation provides material benefit such as specialization, bounded isolation or execution, or independent investigation or verification.",
+	"For delegate_mechanical, delegate_assistant, delegate_engineering, and delegate_designer, direct manager work remains permitted when conversation history, user intent, specialized terminology, unresolved design state, or manager-owned integration outweigh delegation benefits, unless another governing instruction requires delegation.",
+];
 
 /** Tell managers when a codemode delegation grant is warranted without granting it automatically. */
 const CODEMODE_SELECTION_GUIDANCE = "When codemode is active and delegated work materially benefits from JavaScript orchestration, batched/parallel/filtering of selected tools, or classifier/image models, include codemode in the delegated allowlist rather than reserving it for the manager; also include each direct tool the codemode script must call; otherwise omit it.";
@@ -1180,6 +1186,8 @@ class WorkerJob {
 			this.lastProgressAt = Date.now();
 			if (!isRecord(message)) return;
 			if (message.type === "task_dispatcher_boundary") {
+				// Ignore late child boundaries after a terminal disposition.
+				if (isTerminal(this.status)) return;
 				const boundary = message as unknown as GateBoundaryMessage;
 				this.boundaryObserved = true;
 				this.sequence++;
@@ -2286,8 +2294,9 @@ function registerDelegate(pi: ExtensionAPI, role: Role): void {
 		description: ROLE_DESCRIPTIONS[role],
 		promptSnippet: `${name}: start a supervised ${role} delegation that pauses after each completed action batch`,
 		promptGuidelines: [
+			...DELEGATION_SELECTION_GUIDELINES,
 			...(role === "assistant"
-				? ["When no other worker role applies, use delegate_assistant for the user-requested work instead of performing it directly. Retain delegation decisions, worker supervision, result integration, and the final response."]
+				? ["Use delegate_assistant only after the delegation eligibility gate passes and no specialized worker role applies. Retain delegation decisions, worker supervision, result integration, and the final response."]
 				: []),
 			CODEMODE_SELECTION_GUIDANCE,
 			"Supply semantic workload units rather than raw turn or timeout values.",
