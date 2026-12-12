@@ -1,6 +1,7 @@
 /** Exercise worker lifecycle, manager-proxied capabilities, and cleanup against a deterministic fake child. */
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -90,6 +91,7 @@ try {
 		alias: {
 			"@earendil-works/pi-coding-agent": path.join(piRoot, "dist", "index.js"),
 			"@earendil-works/pi-tui": requireFromPi.resolve("@earendil-works/pi-tui"),
+			"typebox/value": requireFromPi.resolve("typebox/value"),
 			typebox: requireFromPi.resolve("typebox"),
 		},
 	});
@@ -116,11 +118,28 @@ try {
 		sourceInfo: { path: `<fake:${entry.name}>`, source: "fake", scope: "temporary", origin: "top-level", baseDir: undefined },
 	}));
 	managerMetadata.push({ name: "registered_only", description: "Registered but excluded from this invocation", annotations: { readOnlyHint: true }, promptGuidelines: [], sourceInfo: { path: "<fake:registered-only>", source: "fake", scope: "temporary", origin: "top-level" } });
+	// Model Pi's inactive-by-default loadout and synchronous local companion requests.
+	const bus = new EventEmitter();
+	let activeToolNames = managerTools.map((entry) => entry.name);
 	const pi = {
-		registerTool(entry) { registeredTools.set(entry.name, entry); },
-		getActiveTools() { return managerTools.map((entry) => entry.name); },
+		/** Honor each tool's registration default without changing the existing loadout. */
+		registerTool(entry) {
+			registeredTools.set(entry.name, entry);
+			if (entry.defaultActive !== false) activeToolNames.push(entry.name);
+		},
+		/** Read and replace the active set without exposing its mutable storage. */
+		getActiveTools() { return [...activeToolNames]; },
+		setActiveTools(names) { activeToolNames = [...names]; },
 		getAllTools() { return managerMetadata; },
 		on(event, handler) { handlers.set(event, handler); },
+		events: {
+			/** Match Pi's unsubscription contract. */
+			on(channel, handler) {
+				bus.on(channel, handler);
+				return () => bus.off(channel, handler);
+			},
+			emit(channel, data) { bus.emit(channel, data); },
+		},
 	};
 	register(pi);
 
@@ -130,8 +149,10 @@ try {
 	const transitiveDecisions = [];
 	let activeParentExecutions = 0;
 	let maximumConcurrentParentExecutions = 0;
+	let sessionId = "fake-session";
 	const context = {
 		cwd: projectRoot,
+		sessionManager: { getSessionId: () => sessionId },
 		hasUI: true,
 		model: activeModel,
 		thinkingLevel: "medium",
@@ -202,7 +223,15 @@ try {
 	const start = registeredTools.get("delegate_engineering");
 	const designerStart = registeredTools.get("delegate_designer");
 	const control = registeredTools.get("delegate_control");
-	assert(start && designerStart && control, "Expected supervised tools to register.");
+	const prepared = registeredTools.get("delegate_prepared");
+	assert(start && designerStart && control && prepared, "Expected supervised tools to register.");
+	const standaloneTools = pi.getActiveTools();
+	assert(!standaloneTools.includes("delegate_prepared"), "No companion has staged a delegation.");
+	assert.equal(prepared.exposure, "model-only");
+	assert.deepEqual(Object.keys(prepared.parameters.properties), ["ticket"]);
+	assert.deepEqual(prepared.reachesTools({ ticket: "unknown" }), []);
+	await handlers.get("session_start")?.({ reason: "startup" }, context);
+	assert.deepEqual(pi.getActiveTools(), standaloneTools);
 	// Pi 1.2 must see only the exact requested grant, never a broad or recursive delegation surface.
 	assert.equal(typeof start.reachesTools, "function", "Delegation starts must expose reachability metadata.");
 	const requestedReachability = ["read", "codemode"];
@@ -279,6 +308,91 @@ try {
 	assert.equal(result.usage.input, 5, "Continuation must return only newly observed usage.");
 	assert.equal(result.usage.totalTokens, 8);
 	assert.deepEqual(control.reachesTools({ jobId: normalJobId, action: "continue" }), []);
+
+	/** Submit a companion request and require any acknowledgement before emit returns. */
+	function preparedRequest(request) {
+		let reply;
+		pi.events.emit("pi-task-dispatcher:prepared:v1", { sessionId, ...request, reply(result) { reply = result; } });
+		return reply;
+	}
+
+	// Staging validates the protocol and does not change the ordinary loadout on invalid requests.
+	const plan = { role: "engineer", task: "prepared read task", tools: ["read"], workload: { ...workload } };
+	assert.match(preparedRequest({ action: "prepare", sessionId: "another-session", plan }).error, /current session/);
+	assert.match(preparedRequest({ action: "prepare", plan: { ...plan, role: "unknown" } }).error, /invalid prepared delegation plan/i);
+	assert.match(preparedRequest({ action: "prepare", plan: { ...plan, workload: { ...workload, investigationUnits: 33 } } }).error, /invalid prepared delegation plan/i);
+	assert.match(preparedRequest({ action: "prepare", plan: { ...plan, tools: ["delegate_prepared"] } }).error, /invalid prepared delegation tool list/i);
+	assert.match(preparedRequest({ action: "prepare", plan: { ...plan, tools: ["read", "read"] } }).error, /invalid prepared delegation tool list/i);
+	assert.deepEqual(pi.getActiveTools(), standaloneTools);
+	assert.deepEqual(start.reachesTools({ tools: ["delegate_prepared"] }), []);
+
+	// Replacing a ticket preserves only the latest immutable plan, without allowing the model to override it.
+	const prior = preparedRequest({ action: "prepare", plan });
+	const current = preparedRequest({ action: "prepare", plan });
+	assert.equal(prior.ok, true);
+	assert.equal(current.ok, true);
+	assert.notEqual(prior.ticket, current.ticket);
+	assert.deepEqual(pi.getActiveTools(), [...standaloneTools, "delegate_prepared"]);
+	plan.task = "changed by companion after staging";
+	plan.tools.push("edit");
+	plan.workload.investigationUnits = 30;
+	assert.deepEqual(prepared.reachesTools({ ticket: prior.ticket }), []);
+	const preparedArgs = { ticket: current.ticket };
+	const exactTools = prepared.reachesTools(preparedArgs);
+	assert.deepEqual(exactTools, ["read"]);
+	exactTools.push("write");
+	assert.deepEqual(prepared.reachesTools(preparedArgs), ["read"]);
+	assert.deepEqual(prepared.reachesTools({ ...preparedArgs, tools: ["edit"] }), []);
+	assert.equal(preparedRequest({ action: "revoke", ticket: prior.ticket }).ok, false);
+	const preparedCallsBefore = parentExecutions.length;
+	const stale = await prepared.execute("stale-prepared", { ticket: prior.ticket }, undefined, undefined, context);
+	assert.equal(stale.isError, true);
+	assert.match(stale.content[0].text, /unknown or stale/i);
+	assert.equal(parentExecutions.length, preparedCallsBefore);
+
+	// A consumed ticket starts the ordinary worker path once and can use the existing continuation tool.
+	result = await prepared.execute("start-prepared", preparedArgs, undefined, undefined, context);
+	assert.equal(result.isError, false);
+	assert.equal(result.details.status, "paused");
+	assert.equal(result.details.taskDisplay, "prepared read task");
+	const preparedRender = prepared.renderResult(result, { expanded: false, isPartial: false }, theme, { ...renderContext, state: {}, lastComponent: undefined }).render(100).join("\n");
+	assert(preparedRender.includes(`${result.details.jobId}: paused`), "The prepared result must show which job paused.");
+	assert.deepEqual(result.details.budget.workload, workload);
+	assert.deepEqual(result.details.tools, ["read"]);
+	assert.deepEqual(parentExecutions.slice(preparedCallsBefore).map((call) => call.name), ["read"]);
+	assert.deepEqual(pi.getActiveTools(), standaloneTools);
+	assert.deepEqual(prepared.reachesTools(preparedArgs), []);
+	assert.equal((await prepared.execute("replay-prepared", preparedArgs, undefined, undefined, context)).isError, true);
+	const busy = preparedRequest({ action: "prepare", plan });
+	assert.equal(busy.ok, true);
+	const blocked = await prepared.execute("busy-prepared", { ticket: busy.ticket }, undefined, undefined, context);
+	assert.match(blocked.content[0].text, /still paused/i);
+	assert.equal(parentExecutions.length, preparedCallsBefore + 1);
+	assert.deepEqual(control.reachesTools({ jobId: result.details.jobId, action: "continue" }), ["read"]);
+	result = await control.execute("continue-prepared", { jobId: result.details.jobId, action: "continue" }, undefined, undefined, context);
+	assert.equal(result.details.status, "completed");
+
+	// Recheck actual callable authorization on use; an unsuccessful start also consumes its ticket.
+	const unavailable = preparedRequest({ action: "prepare", plan: { ...plan, tools: ["registered_only"] } });
+	assert.equal(unavailable.ok, true);
+	result = await prepared.execute("unavailable-prepared", { ticket: unavailable.ticket }, undefined, undefined, context);
+	assert.equal(result.isError, true);
+	assert.match(result.content[0].text, /registered but not callable/i);
+	assert.deepEqual(prepared.reachesTools({ ticket: unavailable.ticket }), []);
+
+	// Explicit revocation and session/branch transitions cannot leave prepared starts available.
+	const revoked = preparedRequest({ action: "prepare", plan });
+	assert.deepEqual(preparedRequest({ action: "revoke", ticket: revoked.ticket }), { ok: true });
+	assert.deepEqual(prepared.reachesTools({ ticket: revoked.ticket }), []);
+	const abandoned = preparedRequest({ action: "prepare", plan });
+	await handlers.get("session_tree")?.({}, context);
+	assert.deepEqual(prepared.reachesTools({ ticket: abandoned.ticket }), []);
+	const replaced = preparedRequest({ action: "prepare", plan });
+	sessionId = "replacement-session";
+	assert.equal((await prepared.execute("other-session-prepared", { ticket: replaced.ticket }, undefined, undefined, context)).isError, true);
+	await handlers.get("session_start")?.({ reason: "resume" }, context);
+	assert.deepEqual(prepared.reachesTools({ ticket: replaced.ticket }), []);
+	assert.deepEqual(pi.getActiveTools(), standaloneTools);
 
 	// Codemode remains local while only the manager-selected non-codemode capability is proxied.
 	await writeFile(configPath, JSON.stringify({ designer: { model: "media-provider/media-model", thinking: "high" } }), "utf8");
@@ -502,7 +616,12 @@ try {
 	result = await start.execute("start-shutdown", { task: "session cleanup", tools: ["read"], workload }, undefined, undefined, context);
 	assert.equal(result.details.status, "paused");
 	const workerStart = await waitForObservation((entry) => entry.kind === "worker-start" && Number.isInteger(entry.pid), "session shutdown child identity");
+	const unused = preparedRequest({ action: "prepare", plan });
+	assert.equal(unused.ok, true);
 	await handlers.get("session_shutdown")?.({}, context);
+	assert.deepEqual(prepared.reachesTools({ ticket: unused.ticket }), []);
+	assert.equal(preparedRequest({ action: "prepare", plan }), undefined, "The session-scoped companion listener survived shutdown.");
+	assert.deepEqual(pi.getActiveTools(), standaloneTools);
 	await waitFor(() => {
 		try {
 			process.kill(workerStart.pid, 0);
@@ -512,7 +631,7 @@ try {
 		}
 	}, "session shutdown child termination");
 
-	console.log("Deterministic fake-RPC lifecycle and manager-proxy checks passed.");
+	console.log("Deterministic fake-RPC lifecycle, prepared-start, and manager-proxy checks passed.");
 } finally {
 	delete process.env.PI_TASK_DISPATCHER_TEST_MODE;
 	delete process.env.PI_TASK_DISPATCHER_CONFIG_PATH;

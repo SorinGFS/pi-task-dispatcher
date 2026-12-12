@@ -31,6 +31,8 @@ for (const required of [
 	"delegate_designer",
 	"delegate_control",
 	"delegate_status",
+	"delegate_prepared",
+	"pi-task-dispatcher:prepared:v1",
 	"codemode-only.ts",
 	"createCodemodeExtension",
 	'mode: "only"',
@@ -83,7 +85,7 @@ if (!source.includes("...DELEGATION_SELECTION_GUIDELINES") || !/only after the d
 }
 if (!/Only after that gate passes, choose a worker role/i.test(readme)) throw new Error("README must select a worker role after eligibility.");
 
-if (packageJson.version !== "3.3.0") throw new Error(`Expected release version 3.3.0, found ${packageJson.version}`);
+if (packageJson.version !== "3.4.0") throw new Error(`Expected release version 3.4.0, found ${packageJson.version}`);
 // Keep test-side RPC framing independent from readline's broader line-separator behavior.
 for (const [name, reader] of [["fake RPC worker", fakeRpcWorker], ["gate probe", gateProbe]]) {
 	if (reader.includes("node:readline")) throw new Error(`${name} still imports node:readline.`);

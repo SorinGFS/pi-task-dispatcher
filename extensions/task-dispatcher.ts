@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	type AgentToolUpdateCallback,
 	type ExtensionAPI,
 	type ExtensionToolContext,
 	getAgentDir,
@@ -15,7 +16,8 @@ import {
 	truncateToVisualLines,
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
+import { Check } from "typebox/value";
 
 type Role = "mechanic" | "assistant" | "engineer" | "designer";
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -322,6 +324,11 @@ const ROLE_TOOL_NAMES: Record<Role, string> = {
 	designer: "delegate_designer",
 };
 
+// Prepared starts use the same nonrecursive capability boundary as the existing role tools.
+const PREPARED_TOOL = "delegate_prepared";
+const PREPARED_CHANNEL = "pi-task-dispatcher:prepared:v1";
+const DELEGATION_TOOL_NAMES = new Set([...Object.values(ROLE_TOOL_NAMES), "delegate_control", "delegate_status", PREPARED_TOOL]);
+
 const ROLE_LABELS: Record<Role, string> = {
 	mechanic: "↗ mechanic",
 	assistant: "↗ assistant",
@@ -351,6 +358,17 @@ const DelegateParams = Type.Object({
 	workload: WorkloadSchema,
 });
 
+// The local event bus carries the plan; the model sees only the one-use ticket schema.
+const PreparedPlanSchema = Type.Object({
+	role: Type.Union(ROLES.map((role) => Type.Literal(role))),
+	...DelegateParams.properties,
+	workload: Type.Object(WorkloadSchema.properties, { additionalProperties: false }),
+}, { additionalProperties: false });
+const PreparedParams = Type.Object({ ticket: Type.String({ pattern: "^[0-9a-f]{32}$" }) }, { additionalProperties: false });
+
+type PreparedDelegation = { ticket: string; plan: Static<typeof PreparedPlanSchema> };
+type PreparedReply = { ok: true; ticket?: string } | { ok: false; error: string };
+
 const ControlParams = Type.Object({
 	jobId: Type.String({ minLength: 1 }),
 	action: Type.Union([
@@ -374,10 +392,10 @@ const StatusParams = Type.Object({
 /** Return only an exact nonrecursive tool list for Pi's pre-execution reachability check. */
 function exactDelegatedReachability(input: unknown): readonly string[] {
 	if (!isRecord(input) || !Array.isArray(input.tools) || input.tools.length > 32) return [];
-	const forbidden = new Set([...Object.values(ROLE_TOOL_NAMES), "delegate_control", "delegate_status"]);
 	const grant: string[] = [];
+	// Reject the whole grant rather than advertising a repair of malformed or recursive input.
 	for (const name of input.tools) {
-		if (typeof name !== "string" || name.length === 0 || name.trim() !== name || forbidden.has(name) || grant.includes(name)) return [];
+		if (typeof name !== "string" || name.length === 0 || name.trim() !== name || DELEGATION_TOOL_NAMES.has(name) || grant.includes(name)) return [];
 		grant.push(name);
 	}
 	return grant;
@@ -1904,8 +1922,7 @@ function buildDelegatedToolManifests(requested: string[], pi: ExtensionAPI, ctx:
 	if (malformed.length > 0) throw new Error(`Delegated tool names must be exact nonempty names: ${malformed.join(", ")}`);
 	const duplicates = requested.filter((name, index) => requested.indexOf(name) !== index);
 	if (duplicates.length > 0) throw new Error(`Delegated tool names must not be repeated: ${[...new Set(duplicates)].join(", ")}`);
-	const forbidden = new Set([...Object.values(ROLE_TOOL_NAMES), "delegate_control", "delegate_status"]);
-	const recursive = requested.filter((name) => forbidden.has(name));
+	const recursive = requested.filter((name) => DELEGATION_TOOL_NAMES.has(name));
 	if (recursive.length > 0) throw new Error(`Delegation tools cannot be delegated recursively: ${recursive.join(", ")}`);
 	if (typeof ctx.executeTool !== "function") throw new Error("The current manager tool context does not expose ctx.executeTool().");
 	const callable = new Map(ctx.tools.map((tool) => [tool.name, tool]));
@@ -2285,6 +2302,52 @@ function snapshotResult(snapshot: WorkerSnapshot, isError = false): { content: A
 	};
 }
 
+/** Start either kind of delegation under the same manager grant, budget, and worker supervision. */
+async function startDelegation(
+	pi: ExtensionAPI,
+	role: Role,
+	toolCallId: string,
+	params: Static<typeof DelegateParams>,
+	signal: AbortSignal | undefined,
+	onUpdate: AgentToolUpdateCallback<WorkerSnapshot | undefined> | undefined,
+	ctx: ExtensionToolContext,
+) {
+	// A second start is not permission to stop the existing worker.
+	if (activeJob && !isTerminal(activeJob.status)) {
+		return { content: [{ type: "text" as const, text: `Cannot start ${role}: ${activeJob.id} is still ${activeJob.status}.` }], details: undefined, isError: true };
+	}
+	try {
+		// Validate the current callable grant before spawning a child or starting its budget.
+		if (activeJob) {
+			await activeJob.dispose();
+			activeJob = undefined;
+		}
+		const config = loadConfig();
+		const manifests = buildDelegatedToolManifests(params.tools, pi, ctx);
+		const resolved = resolveWorkerConfig(config[role], ctx);
+		const budget = calculateBudget(role, params.workload, resolved.contextWindow, resolved.maxTokens, config.policy);
+		const job = new WorkerJob(role, params.task, manifests, resolved.role, ctx.cwd, config.policy, budget, pi, ctx.tools);
+		activeJob = job;
+		/** Report the same supervised boundary and progress in both start tools. */
+		const progress = (snapshot: WorkerSnapshot) => {
+			updateWorkerStatus(ctx, snapshot);
+			onUpdate?.({ content: [{ type: "text", text: formatSnapshot(snapshot) }], details: snapshot });
+		};
+		const snapshot = await job.start(toolCallId, signal, progress, ctx);
+		updateWorkerStatus(ctx, snapshot);
+		return snapshotResult(snapshot, snapshot.status === "failed" || snapshot.status === "hard_stopped");
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		if (activeJob && !isTerminal(activeJob.status)) await activeJob.stop("hard_stopped", message);
+		const snapshot = activeJob?.snapshot();
+		if (!snapshot) return { content: [{ type: "text" as const, text: `Cannot start ${role}: ${message}` }], details: undefined, isError: true };
+		updateWorkerStatus(ctx, snapshot);
+		const result = snapshotResult(snapshot, true);
+		result.content[0].text = `Cannot start ${role}: ${message}\n\n${result.content[0].text}`;
+		return result;
+	}
+}
+
 /** Register one role-specific supervised worker starter. */
 function registerDelegate(pi: ExtensionAPI, role: Role): void {
 	const name = ROLE_TOOL_NAMES[role];
@@ -2326,38 +2389,103 @@ function registerDelegate(pi: ExtensionAPI, role: Role): void {
 		renderResult(result, { expanded, isPartial }, theme, context) {
 			return renderWorkerResult(result as any, expanded, isPartial, theme, context);
 		},
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			try {
-				if (activeJob && !isTerminal(activeJob.status)) throw new Error(`${activeJob.id} is still ${activeJob.status}.`);
-				if (activeJob) {
-					await activeJob.dispose();
-					activeJob = undefined;
-				}
-				const config = loadConfig();
-				const manifests = buildDelegatedToolManifests(params.tools, pi, ctx);
-				const resolved = resolveWorkerConfig(config[role], ctx);
-				const budget = calculateBudget(role, params.workload, resolved.contextWindow, resolved.maxTokens, config.policy);
-				const job = new WorkerJob(role, params.task, manifests, resolved.role, ctx.cwd, config.policy, budget, pi, ctx.tools);
-				activeJob = job;
-				const progress = (snapshot: WorkerSnapshot) => {
-					updateWorkerStatus(ctx, snapshot);
-					onUpdate?.({ content: [{ type: "text", text: formatSnapshot(snapshot) }], details: snapshot });
-				};
-				const snapshot = await job.start(toolCallId, signal, progress, ctx);
-				updateWorkerStatus(ctx, snapshot);
-				return snapshotResult(snapshot, snapshot.status === "failed" || snapshot.status === "hard_stopped");
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				if (activeJob && !isTerminal(activeJob.status)) await activeJob.stop("hard_stopped", message);
-				const snapshot = activeJob?.snapshot();
-				if (!snapshot) return { content: [{ type: "text", text: `Cannot start ${role}: ${message}` }], details: undefined, isError: true };
-				updateWorkerStatus(ctx, snapshot);
-				const result = snapshotResult(snapshot, true);
-				result.content[0].text = `Cannot start ${role}: ${message}\n\n${result.content[0].text}`;
-				return result;
-			}
+		/** Keep the standalone tool contract on the shared start path. */
+		execute(toolCallId, params, signal, onUpdate, ctx) {
+			return startDelegation(pi, role, toolCallId, params, signal, onUpdate, ctx);
 		},
 	});
+}
+
+/** Stage at most one prepared start for a trusted companion without depending on that companion. */
+function registerPrepared(pi: ExtensionAPI): () => void {
+	let sessionId: string | undefined;
+	let pending: PreparedDelegation | undefined;
+	let unsubscribe: (() => void) | undefined;
+
+	/** Withdraw only the optional tool and discard its in-memory plan. */
+	const clearPending = () => {
+		pending = undefined;
+		const tools = pi.getActiveTools();
+		if (tools.includes(PREPARED_TOOL)) pi.setActiveTools(tools.filter((name) => name !== PREPARED_TOOL));
+	};
+
+	/** Resolve the same ticket for reachability and execution, with no caller-supplied plan overrides. */
+	const matchingPlan = (input: unknown) =>
+		pending && isRecord(input) && Object.keys(input).length === 1 && input.ticket === pending.ticket ? pending.plan : undefined;
+
+	// The optional model-facing declaration is inactive until a companion stages a plan.
+	pi.registerTool({
+		name: PREPARED_TOOL,
+		label: "↗ prepared delegation",
+		description: "Start a supervised delegation from a companion extension's one-use ticket.",
+		promptGuidelines: [
+			"Use delegate_prepared only with the current ticket supplied by the companion for an eligible delegation. Inspect each paused state before using delegate_control.",
+		],
+		parameters: PreparedParams,
+		defaultActive: false,
+		exposure: "model-only",
+		executionMode: "sequential",
+		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+		// The live ticket advertises exactly the selected names, not a generic capability grant.
+		reachesTools(input) { return matchingPlan(input)?.tools.slice() ?? []; },
+		/** Show the job header in the result because the call displays only the ticket. */
+		renderResult(result, { expanded, isPartial }, theme, context) {
+			return renderWorkerResult(result, expanded, isPartial, theme, context, true);
+		},
+		/** Consume the ticket before awaiting launch, even if the current grant prevents that launch. */
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			const plan = sessionId === ctx.sessionManager.getSessionId() ? matchingPlan(params) : undefined;
+			if (!plan) return { content: [{ type: "text", text: "Unknown or stale prepared delegation ticket." }], details: undefined, isError: true };
+			clearPending();
+			return startDelegation(pi, plan.role, toolCallId, plan, signal, onUpdate, ctx);
+		},
+	});
+
+	/** Process local companion requests synchronously so emit can report whether a plan was staged. */
+	const receive = (request: unknown) => {
+		if (!isRecord(request) || typeof request.reply !== "function") return;
+		let result: PreparedReply;
+		try {
+			if (request.sessionId !== sessionId) throw new Error("Prepared delegation does not match the current session.");
+			if (request.action === "prepare") {
+				// Validate a private snapshot; future edits to the caller's object cannot change the grant.
+				const plan = structuredClone(request.plan);
+				if (!Check(PreparedPlanSchema, plan)) throw new Error("Invalid prepared delegation plan: expected role, task, tools, and workload.");
+				if (exactDelegatedReachability(plan).length !== plan.tools.length) throw new Error("Invalid prepared delegation tool list.");
+				validateWorkload(plan.workload);
+				const ticket = randomBytes(16).toString("hex");
+				const tools = pi.getActiveTools();
+				if (!tools.includes(PREPARED_TOOL)) pi.setActiveTools([...tools, PREPARED_TOOL]);
+				if (!pi.getActiveTools().includes(PREPARED_TOOL)) throw new Error("The current tool loadout does not allow delegate_prepared.");
+				pending = { ticket, plan };
+				result = { ok: true, ticket };
+			} else if (request.action === "revoke") {
+				if (!pending || request.ticket !== pending.ticket) throw new Error("Unknown or stale prepared delegation ticket.");
+				clearPending();
+				result = { ok: true };
+			} else {
+				throw new Error("Unknown prepared delegation action.");
+			}
+		} catch (error) {
+			result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+		}
+		request.reply(result);
+	};
+
+	// Prepared plans do not follow a branch change, a session replacement, or a reload.
+	pi.on("session_start", (_event, ctx) => {
+		clearPending();
+		sessionId = ctx.sessionManager.getSessionId();
+		unsubscribe?.();
+		unsubscribe = pi.events.on(PREPARED_CHANNEL, receive);
+	});
+	pi.on("session_tree", clearPending);
+	return () => {
+		unsubscribe?.();
+		unsubscribe = undefined;
+		sessionId = undefined;
+		clearPending();
+	};
 }
 
 /** Register the explicit manager decisions that resume or close a paused delegation. */
@@ -2462,13 +2590,19 @@ export default function taskDispatcher(pi: ExtensionAPI): void {
 	for (const role of ROLES) registerDelegate(pi, role);
 	registerControl(pi);
 	registerStatus(pi);
+	const clearPrepared = typeof pi.events?.on === "function" && typeof pi.setActiveTools === "function" ? registerPrepared(pi) : undefined;
 	pi.on("tool_call", (event) => activeJob
 		? activeJob.authorizeNestedToolCall(event.parentToolCallId, event.toolName)
 		: revokedExecutorDecision(event.parentToolCallId, event.toolName));
 	pi.on("session_shutdown", async () => {
-		if (activeJob) await activeJob.dispose();
-		activeJob = undefined;
-		revokedExecutorRoots.clear();
-		revokedExecutorGuardSaturated = false;
+		try {
+			clearPrepared?.();
+		} finally {
+			// Withdrawing an optional tool must not prevent the live worker from being disposed.
+			if (activeJob) await activeJob.dispose();
+			activeJob = undefined;
+			revokedExecutorRoots.clear();
+			revokedExecutorGuardSaturated = false;
+		}
 	});
 }

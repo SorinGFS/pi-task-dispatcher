@@ -101,6 +101,36 @@ Pi 1.2's `reachesTools` metadata exposes only the job's exact fixed grant for a 
 
 The current formula derives planned work turns from those units, applies a role factor and a bounded scale based on the selected delegated model's own context window, reserves two additional turns for synthesis or recovery, then derives active execution time from calculated turns plus expected long-running time. Administrative ceilings always win. Formula inputs and results are returned in every state report so they can be reviewed and recalculated. Time spent paused for manager deliberation does not consume the active execution budget.
 
+## Prepared starts from a companion extension
+
+The optional prepared-start bridge is available in 3.4.0. Standalone use needs no companion, MCP server, or extra configuration. The regular role tools keep their existing arguments. In an active session, a trusted companion can stage an already authorized plan over Pi's local extension event bus:
+
+```js
+let response;
+pi.events.emit("pi-task-dispatcher:prepared:v1", {
+  action: "prepare",
+  sessionId: ctx.sessionManager.getSessionId(),
+  plan: {
+    role: "mechanic", // mechanic, assistant, engineer, or designer
+    task: "Read README.md and report its title.",
+    tools: ["read"],
+    workload: {
+      investigationUnits: 1,
+      changeUnits: 0,
+      verificationUnits: 0,
+      expectedLongRunningSeconds: 0,
+    },
+  },
+  reply(result) { response = result; },
+});
+```
+
+The reply is synchronous: `{ ok: true, ticket }` stages the plan; `{ ok: false, error }` rejects it. No reply means the bridge is not listening in this session. On success, give the manager the ticket to call `delegate_prepared({ ticket })`. It does not need to reproduce the plan. The tool is model-only and inactive by default. An accepted plan activates it for that ticket; it advertises only the plan's exact child tool list and checks the current callable grant again at launch. Prepared and ordinary jobs share the same budgets, supervision, reports, and `delegate_control` operations.
+
+The dispatcher snapshots one pending plan per session. A successful new preparation replaces it, and an attempt to start with a matching ticket consumes it even if launch fails. To discard it before use, emit on the same channel with `{ action: "revoke", sessionId, ticket, reply }`. Only the current ticket can be revoked; success replies with `{ ok: true }`. Revoke when the plan becomes stale or focus is turned off. Branch navigation, session replacement, and reload also discard pending plans. Unknown, replaced, and consumed tickets are rejected, never retried as ordinary delegations.
+
+The event bus is for trusted extension code, not user or model text. Staging a plan does not grant authorization or bypass any dispatcher check.
+
 ## Safe action boundaries
 
 A worker run proceeds as follows:
@@ -230,7 +260,7 @@ npm run check
 npm run test:gate
 ```
 
-`check` runs static release invariants and deterministic fake-RPC lifecycle and renderer scenarios. The fake child verifies exact manager capability grants, extension-defined tools, built-in-name manager overrides, transitive-call confinement, codemode-only loading, proxy streaming/results/usage stripping, images and structured content, concurrent manager execution, nonce/name/replay/paused-request rejection, continuation revalidation, cancellation, child-exit/session-shutdown cleanup, pause/resume, output-limit recovery, presentation compaction, and existing fail-closed lifecycle paths without a model request.
+`check` runs static release invariants and deterministic fake-RPC lifecycle and renderer scenarios. The fake child verifies standalone starts, optional prepared ticket activation and revocation, exact manager capability grants, extension-defined tools, built-in-name manager overrides, transitive-call confinement, codemode-only loading, proxy streaming/results/usage stripping, images and structured content, concurrent manager execution, nonce/name/replay/paused-request rejection, continuation revalidation, cancellation, child-exit/session-shutdown cleanup, pause/resume, output-limit recovery, presentation compaction, and existing fail-closed lifecycle paths without a model request.
 
 `test:gate` loads the release extension and performs a small live model integration check with the active parent model exported by Pi through `PI_PROVIDER`, `PI_MODEL`, and `PI_REASONING_LEVEL`, falling back to the first available model listed by Pi when those values are unavailable; it contains no provider assumption. Optional `PI_TASK_DISPATCHER_GATE_MODEL` and `PI_TASK_DISPATCHER_GATE_THINKING` overrides are available for explicit test matrices. The probe verifies generated native codemode-only loading, a codemode script calling `read` through the manager proxy exactly once, a private pause after that completed batch, and subsequent completion in the same in-memory child. It requires configured credentials and therefore is not a hermetic unit test.
 

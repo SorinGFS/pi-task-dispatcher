@@ -74,6 +74,7 @@ try {
 		alias: {
 			"@earendil-works/pi-coding-agent": path.join(piRoot, "dist", "index.js"),
 			"@earendil-works/pi-tui": requireFromPi.resolve("@earendil-works/pi-tui"),
+			"typebox/value": requireFromPi.resolve("typebox/value"),
 			typebox: requireFromPi.resolve("typebox"),
 		},
 	});
