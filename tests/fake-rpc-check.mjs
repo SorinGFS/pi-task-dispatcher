@@ -9,7 +9,8 @@ import path from "node:path";
 
 // Resolve jiti from the installed Pi runtime so this package does not duplicate Pi's TypeScript loader.
 const installRoot = process.env.PI_MANAGED_INSTALL_ROOT ?? path.join(homedir(), ".pi", "agent", "install");
-const piVersion = (await readFile(path.join(installRoot, "current-version"), "utf8")).trim();
+const piVersion = process.env.PI_TASK_DISPATCHER_TEST_VERSION ?? (await readFile(path.join(installRoot, "current-version"), "utf8")).trim();
+if (!/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(piVersion)) throw new Error("Expected an installed Pi release version.");
 const piRoot = path.join(installRoot, "releases", piVersion, "node_modules", "@earendil-works", "pi-coding-agent");
 const requireFromPi = createRequire(path.join(piRoot, "package.json"));
 const { createJiti } = requireFromPi("jiti");
@@ -131,6 +132,8 @@ try {
 		getActiveTools() { return [...activeToolNames]; },
 		setActiveTools(names) { activeToolNames = [...names]; },
 		getAllTools() { return managerMetadata; },
+		// A pending namespace is not itself a capability.
+		getPendingNamespaces() { return [{ namespace: { name: "mcp__pending" }, ready: new Promise(() => {}) }]; },
 		on(event, handler) { handlers.set(event, handler); },
 		events: {
 			/** Match Pi's unsubscription contract. */
@@ -240,26 +243,30 @@ try {
 	assert.notStrictEqual(advertisedReachability, requestedReachability, "Reachability must not expose the caller's mutable tool array.");
 	assert.deepEqual(start.reachesTools({ tools: ["read", "delegate_control"] }), []);
 	assert.deepEqual(start.reachesTools({ tools: ["read", "read"] }), []);
+	// Child CLI patterns, additions and comma lists cannot represent individual tools.
+	for (const name of ["read,edit", "mcp__pending__*", "+read", "-read"]) {
+		assert.deepEqual(start.reachesTools({ tools: [name] }), []);
+	}
 	assert.equal(typeof control.reachesTools, "function", "Delegation controls must expose reachability metadata.");
 	assert.deepEqual(control.reachesTools({ jobId: "missing", action: "continue" }), []);
 	assert(registeredTools.has("delegate_mechanical") && registeredTools.has("delegate_assistant"), "Expected every worker role to register.");
 	const schemaGuidance = registeredTools.get("delegate_mechanical").parameters.properties.tools.description;
 	assert.match(schemaGuidance, /codemode.*allowlist.*direct tool.*otherwise omit/i, "Schema guidance no longer describes the codemode delegation rule.");
-	// Check the actual registered metadata for the common eligibility gate and direct-work discretion.
+	// Check the actual registered metadata for the delegation default and scoped accuracy exception.
 	const roleNames = ["delegate_mechanical", "delegate_assistant", "delegate_engineering", "delegate_designer"];
 	for (const name of roleNames) {
 		const delegate = registeredTools.get(name);
 		assert.equal(delegate.parameters.properties.tools.description, schemaGuidance, `${name} does not expose shared codemode guidance.`);
 		assert(delegate.promptGuidelines.includes(schemaGuidance), `${name} does not expose manager codemode guidance.`);
 		const guidance = delegate.promptGuidelines.join(" ");
-		assert.match(guidance, /without losing material context.*independently reviewed.*material benefit/i);
-		assert.match(guidance, /direct manager work remains permitted.*conversation history.*user intent.*specialized terminology.*unresolved design state.*manager-owned integration.*unless another governing instruction requires delegation/i);
+		assert.match(guidance, /delegate bounded, separable work by default.*transfer the material context.*independently review/i);
+		assert.match(guidance, /lose accuracy in a handoff.*delegate a supporting check instead.*handle trivial tasks directly/i);
 		for (const roleName of roleNames) assert(guidance.includes(roleName), `${name} guidance omits ${roleName}.`);
 		assert.doesNotMatch(guidance, /instead of performing it directly/i);
 	}
 	const assistant = registeredTools.get("delegate_assistant");
-	assert.match(assistant.promptGuidelines.join(" "), /only after the delegation eligibility gate passes and no specialized worker role applies/i);
-	assert.match(assistant.description, /bounded, self-contained work that benefits from delegation when no specialized worker role applies/i);
+	assert.match(assistant.promptGuidelines.join(" "), /delegate_assistant for other bounded work.*retain supervision, integration, and the final response/i);
+	assert.match(assistant.description, /bounded, self-contained work when no specialized worker role applies/i);
 	const theme = { fg(_color, text) { return text; }, bold(text) { return text; } };
 	let rendererInvalidations = 0;
 	const renderContext = { args: {}, state: {}, invalidate() { rendererInvalidations++; }, cwd: projectRoot };
@@ -396,6 +403,15 @@ try {
 
 	// Codemode remains local while only the manager-selected non-codemode capability is proxied.
 	await writeFile(configPath, JSON.stringify({ designer: { model: "media-provider/media-model", thinking: "high" } }), "utf8");
+	// Pi 1.9 public metadata can carry the output contract even when the callable omits it.
+	const readTool = managerTools.find(entry => entry.name === "read");
+	const readInfo = managerMetadata.find(entry => entry.name === "read");
+	readInfo.outputSchema = readTool.outputSchema;
+	delete readTool.outputSchema;
+	readInfo.exposure = "codemode";
+	pi.setActiveTools(standaloneTools.filter(name => name !== "read"));
+	result = await start.execute("script-only", { task: "do not promote", tools: ["read"], workload }, undefined, undefined, context);
+	assert.match(result.content[0].text, /include active codemode/i);
 	process.env.PI_TASK_DISPATCHER_FAKE_SCENARIO = "codemode";
 	result = await designerStart.execute("start-designer", { task: "fake image job", tools: ["read", "codemode"], workload }, undefined, undefined, context);
 	assert.equal(result.isError, false);
@@ -411,6 +427,10 @@ try {
 	assert.equal(result.usage.output, 5);
 	result = await control.execute("continue-designer", { jobId: result.details.jobId, action: "continue", actionBatches: 1 }, undefined, undefined, context);
 	assert.equal(result.details.status, "completed");
+	readTool.outputSchema = readInfo.outputSchema;
+	delete readInfo.outputSchema;
+	delete readInfo.exposure;
+	pi.setActiveTools(standaloneTools);
 	await writeFile(configPath, "{}\n", "utf8");
 
 	// Parent streaming updates replace partial presentation text and preserve the bounded/expanded display contract.
@@ -519,6 +539,18 @@ try {
 	assert.match(identityRevalidated.content[0].text, /original callable identity/i);
 	managerTools[readIndex] = originalReadTool;
 
+	// A conflicting 1.9 public declaration or a change in exposure must not silently change a proxy.
+	readInfo.outputSchema = { type: "string" };
+	result = await start.execute("conflicting-output", { task: "check output", tools: ["read"], workload }, undefined, undefined, context);
+	assert.match(result.content[0].text, /conflicting callable and public output/);
+	delete readInfo.outputSchema;
+	readInfo.exposure = "direct";
+	result = await start.execute("exposure", { task: "check exposure", tools: ["read"], workload }, undefined, undefined, context);
+	readInfo.exposure = "deferred";
+	const changed = await control.execute("changed-exposure", { jobId: result.details.jobId, action: "continue" }, undefined, undefined, context);
+	assert.equal(changed.details.status, "hard_stopped");
+	delete readInfo.exposure;
+
 	// Namespace aliases are copied into the proxy manifest and must participate in continuation fingerprints.
 	const extensionMetadata = managerMetadata.find((entry) => entry.name === "extension_tool");
 	assert(extensionMetadata?.namespace, "Expected extension namespace metadata.");
@@ -560,6 +592,34 @@ try {
 	result = await start.execute("start-noncallable", { task: "reject unavailable tool", tools: ["registered_only"], workload }, undefined, undefined, context);
 	assert.equal(result.isError, true);
 	assert.match(result.content[0].text, /registered but not callable/i);
+
+	// Model-facing memory tools cannot be proxied, and pending namespaces cannot grant a wildcard.
+	managerMetadata.push({ name: "jsm_recall", exposure: "model-only" });
+	result = await start.execute("memory", { task: "manager only", tools: ["jsm_recall"], workload }, undefined, undefined, context);
+	assert.match(result.content[0].text, /model-only/);
+	result = await start.execute("pending", { task: "not yet registered", tools: ["mcp__pending__read"], workload }, undefined, undefined, context);
+	assert.match(result.content[0].text, /still connecting/);
+
+	// Startup must verify the model and overflow protection before sending the task.
+	await rm(promptMarker, { force: true });
+	for (const [scenario, reason] of [["wrong-model", /requested model/], ["disabled-compaction", /automatic compaction/]]) {
+		process.env.PI_TASK_DISPATCHER_FAKE_SCENARIO = scenario;
+		result = await start.execute(scenario, { task: "must not run", tools: ["read"], workload }, undefined, undefined, context);
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, reason);
+		await assert.rejects(access(promptMarker), /ENOENT/);
+	}
+	// A paused child and its status must not follow the manager to a sibling branch.
+	process.env.PI_TASK_DISPATCHER_FAKE_SCENARIO = "clamped";
+	result = await start.execute("branch-a", { task: "branch scoped", tools: ["read"], workload }, undefined, undefined, context);
+	assert.equal(result.details.status, "paused");
+	assert.equal(result.details.thinking, "low");
+	const resume = { jobId: result.details.jobId, action: "continue" };
+	await handlers.get("session_tree")({}, context);
+	assert.deepEqual(control.reachesTools(resume), []);
+	assert.equal((await control.execute("branch-b", resume, undefined, undefined, context)).isError, true);
+	assert.equal((await registeredTools.get("delegate_status").execute("status", {}, undefined, undefined, context)).isError, true);
+	assert.equal(statusUpdates.at(-1).text, undefined);
 
 	// Existing lifecycle fail-closed paths remain enforced with the manager proxy present.
 	process.env.PI_TASK_DISPATCHER_FAKE_SCENARIO = "length";

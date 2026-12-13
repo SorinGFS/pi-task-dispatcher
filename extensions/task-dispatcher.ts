@@ -312,7 +312,7 @@ Own only the supplied image, video, audio, or media-asset objective while the ca
 
 const ROLE_DESCRIPTIONS: Record<Role, string> = {
 	mechanic: "Start a supervised mechanical delegation for prescribed execution with a known method and result.",
-	assistant: "Start a supervised assistant delegation for bounded, self-contained work that benefits from delegation when no specialized worker role applies.",
+	assistant: "Start a supervised assistant delegation for bounded, self-contained work when no specialized worker role applies.",
 	engineer: "Start a supervised engineering delegation for uncertain, cross-component, or implementation-intensive work.",
 	designer: "Start a supervised media-design delegation for image generation or editing and command-line image, video, or audio processing.",
 };
@@ -343,14 +343,15 @@ const WorkloadSchema = Type.Object({
 	expectedLongRunningSeconds: Type.Integer({ minimum: 0, maximum: 3_600 }),
 });
 
-/** Apply the same delegation eligibility and manager-discretion policy to every worker role. */
+/** Prefer useful handoffs without transferring decisions that depend on manager-only context. */
 const DELEGATION_SELECTION_GUIDELINES = [
-	"Use delegate_mechanical, delegate_assistant, delegate_engineering, or delegate_designer only when the bounded subtask can be transferred without losing material context, its result can be independently reviewed, and delegation provides material benefit such as specialization, bounded isolation or execution, or independent investigation or verification.",
-	"For delegate_mechanical, delegate_assistant, delegate_engineering, and delegate_designer, direct manager work remains permitted when conversation history, user intent, specialized terminology, unresolved design state, or manager-owned integration outweigh delegation benefits, unless another governing instruction requires delegation.",
+	"Delegate bounded, separable work by default when you can transfer the material context and independently review the result. Before starting substantial work, identify a useful investigation, implementation, or verification task and hand it off rather than doing it first yourself.",
+	"Keep only the parts that need your judgment or would lose accuracy in a handoff. If the main decision needs conversation history, delegate a supporting check instead. Handle trivial tasks directly when coordination would outweigh the work. Respect explicit delegation constraints.",
+	"Use delegate_mechanical for prescribed steps, delegate_engineering for uncertain or cross-component work, delegate_designer for media, and delegate_assistant for other bounded work. Retain supervision, integration, and the final response.",
 ];
 
 /** Tell managers when a codemode delegation grant is warranted without granting it automatically. */
-const CODEMODE_SELECTION_GUIDANCE = "When codemode is active and delegated work materially benefits from JavaScript orchestration, batched/parallel/filtering of selected tools, or classifier/image models, include codemode in the delegated allowlist rather than reserving it for the manager; also include each direct tool the codemode script must call; otherwise omit it.";
+const CODEMODE_SELECTION_GUIDANCE = "When codemode is active and delegated work needs script-only tools or materially benefits from JavaScript orchestration, batching, filtering, or classifier/image models, include codemode in the delegated allowlist and grant each direct tool or script-only tool the script must call; otherwise omit it.";
 
 const DelegateParams = Type.Object({
 	task: Type.String({ minLength: 1, maxLength: 12_000 }),
@@ -389,13 +390,18 @@ const StatusParams = Type.Object({
 	jobId: Type.Optional(Type.String({ minLength: 1 })),
 });
 
+/** Reject CLI list syntax: the child receives a comma-separated --tools allowlist, not patterns. */
+function exactToolName(name: unknown): name is string {
+	return typeof name === "string" && name.length > 0 && name.trim() === name && !/^[+-]|[,*]/.test(name);
+}
+
 /** Return only an exact nonrecursive tool list for Pi's pre-execution reachability check. */
 function exactDelegatedReachability(input: unknown): readonly string[] {
 	if (!isRecord(input) || !Array.isArray(input.tools) || input.tools.length > 32) return [];
 	const grant: string[] = [];
 	// Reject the whole grant rather than advertising a repair of malformed or recursive input.
 	for (const name of input.tools) {
-		if (typeof name !== "string" || name.length === 0 || name.trim() !== name || DELEGATION_TOOL_NAMES.has(name) || grant.includes(name)) return [];
+		if (!exactToolName(name) || DELEGATION_TOOL_NAMES.has(name) || grant.includes(name)) return [];
 		grant.push(name);
 	}
 	return grant;
@@ -886,7 +892,7 @@ class WorkerJob {
 	readonly tools: string[];
 	readonly manifests: readonly DelegatedToolManifest[];
 	readonly model: string;
-	readonly thinking: ThinkingLevel;
+	private thinking: ThinkingLevel;
 	readonly cwd: string;
 	readonly policy: DispatcherPolicy;
 	readonly budget: CalculatedBudget;
@@ -1007,7 +1013,20 @@ class WorkerJob {
 		this.attachProcessHandlers();
 		this.activeStartedAt = Date.now();
 		try {
-			await this.request("set_auto_compaction", { type: "set_auto_compaction", enabled: true }, this.operationTimeout(30_000));
+			// Read effective child settings. Pi's compaction setter persists to user settings even under --no-session.
+			const state = await this.request("get_state", { type: "get_state" }, this.operationTimeout(30_000));
+			if (!state.success || !isRecord(state.data) || !isRecord(state.data.model)
+				|| `${state.data.model.provider}/${state.data.model.id}` !== this.model) {
+				throw new Error(`Worker did not confirm the requested model ${this.model}.`);
+			}
+			const level = state.data.thinkingLevel;
+			if (typeof level !== "string" || !THINKING_LEVELS.has(level as ThinkingLevel)) {
+				throw new Error("Worker did not report a supported thinking level.");
+			}
+			this.thinking = level as ThinkingLevel;
+			if (state.data.autoCompactionEnabled !== true) {
+				throw new Error("Worker requires automatic compaction. Check Pi's compaction.enabled setting; the dispatcher will not change it.");
+			}
 		} finally {
 			this.commitActiveElapsed();
 		}
@@ -1918,8 +1937,8 @@ function resolveWorkerConfig(config: WorkerRoleConfig, ctx: ExtensionToolContext
 
 /** Build exact child manifests from manager-callable tools plus the explicitly active child-local codemode. */
 function buildDelegatedToolManifests(requested: string[], pi: ExtensionAPI, ctx: ExtensionToolContext): DelegatedToolManifest[] {
-	const malformed = requested.filter((name) => name.trim() !== name || name.length === 0);
-	if (malformed.length > 0) throw new Error(`Delegated tool names must be exact nonempty names: ${malformed.join(", ")}`);
+	const malformed = requested.filter((name) => !exactToolName(name));
+	if (malformed.length > 0) throw new Error(`Delegated tools require exact names without CLI list syntax: ${malformed.join(", ")}`);
 	const duplicates = requested.filter((name, index) => requested.indexOf(name) !== index);
 	if (duplicates.length > 0) throw new Error(`Delegated tool names must not be repeated: ${[...new Set(duplicates)].join(", ")}`);
 	const recursive = requested.filter((name) => DELEGATION_TOOL_NAMES.has(name));
@@ -1932,13 +1951,28 @@ function buildDelegatedToolManifests(requested: string[], pi: ExtensionAPI, ctx:
 		? !active.has(name) || !metadata.has(name)
 		: !callable.has(name));
 	if (unavailable.length > 0) {
+		// Pi 1.10 adds pending namespaces; earlier managers expose registered tools only.
+		const pending = "getPendingNamespaces" in pi && typeof pi.getPendingNamespaces === "function"
+			? pi.getPendingNamespaces() as { namespace: { name: string } }[] : undefined;
 		const detail = unavailable.map((name) => {
 			if (name === "codemode" && metadata.has(name)) return `${name} (registered but not active in the manager)`;
+			if (metadata.get(name)?.exposure === "model-only") return `${name} (model-only; the manager must perform this step)`;
+			if (!metadata.has(name) && pending?.some(({ namespace }) => name.startsWith(namespace.name + "__"))) {
+				return `${name} (namespace still connecting; retry after registration)`;
+			}
 			return metadata.has(name)
 				? `${name} (registered but not callable through ctx.executeTool())`
 				: `${name} (not registered or callable through ctx.executeTool())`;
 		});
 		throw new Error(`Requested delegated tools are unavailable: ${detail.join(", ")}`);
+	}
+	// Pi may route provider-incompatible declarations through codemode. Never promote them to direct child declarations.
+	const scriptOnly = requested.filter((name) => {
+		const exposure = metadata.get(name)?.exposure;
+		return !active.has(name) && (exposure === "codemode" || exposure === "deferred");
+	});
+	if (scriptOnly.length && !requested.includes("codemode")) {
+		throw new Error(`Include active codemode with non-declared tools: ${scriptOnly.join(", ")}`);
 	}
 	const manifests = requested.map((name) => {
 		const localCodemode = name === "codemode";
@@ -1952,9 +1986,15 @@ function buildDelegatedToolManifests(requested: string[], pi: ExtensionAPI, ctx:
 		}
 		const parameters = cloneJsonValue(localCodemode ? info.parameters : tool?.parameters, `${name} parameter schema`);
 		if (!isRecord(parameters)) throw new Error(`Delegated tool ${name} parameter schema must be a JSON object.`);
-		const outputSchema = localCodemode || tool?.outputSchema === undefined
+		// Pi 1.9 exposes the public output contract used by codemode's api() lookup.
+		const output = tool?.outputSchema ?? info.outputSchema;
+		const outputSchema = localCodemode || output === undefined
 			? undefined
-			: cloneJsonValue(tool.outputSchema, `${name} output schema`);
+			: cloneJsonValue(output, `${name} output schema`);
+		if (outputSchema !== undefined && info.outputSchema !== undefined && output !== info.outputSchema
+			&& stableJson(outputSchema) !== stableJson(cloneJsonValue(info.outputSchema, `${name} public output schema`))) {
+			throw new Error(`Delegated tool ${name} has conflicting callable and public output schemas.`);
+		}
 		const rawSourceInfo = info.sourceInfo;
 		if (!isRecord(rawSourceInfo)
 			|| typeof rawSourceInfo.path !== "string"
@@ -2029,8 +2069,8 @@ function buildDelegatedToolManifests(requested: string[], pi: ExtensionAPI, ctx:
 		};
 		return {
 			...manifest,
-			// Preserve namespace aliases in the immutable compatibility surface checked before every resume.
-			fingerprint: stableJson(cloneJsonValue({ ...manifest, sourceInfo }, `${name} delegated manifest`)),
+			// Recheck both the declaration and its visibility before resuming or forwarding calls.
+			fingerprint: stableJson(cloneJsonValue({ ...manifest, sourceInfo, exposure: info.exposure ?? null }, `${name} delegated manifest`)),
 		};
 	});
 	assertJsonByteLimit(manifests as unknown as JsonValue, "delegated tool manifest", PROXY_MANIFEST_LIMIT_BYTES);
@@ -2358,9 +2398,7 @@ function registerDelegate(pi: ExtensionAPI, role: Role): void {
 		promptSnippet: `${name}: start a supervised ${role} delegation that pauses after each completed action batch`,
 		promptGuidelines: [
 			...DELEGATION_SELECTION_GUIDELINES,
-			...(role === "assistant"
-				? ["Use delegate_assistant only after the delegation eligibility gate passes and no specialized worker role applies. Retain delegation decisions, worker supervision, result integration, and the final response."]
-				: []),
+			"Keep model-only tools and session memory with the manager. Pass only needed facts, not session handles. Grant exact registered names, not aliases or patterns.",
 			CODEMODE_SELECTION_GUIDANCE,
 			"Supply semantic workload units rather than raw turn or timeout values.",
 			"Inspect every paused state and choose continue, revise, recalculate, compact, checkpoint, cancel, or take over.",
@@ -2397,7 +2435,7 @@ function registerDelegate(pi: ExtensionAPI, role: Role): void {
 }
 
 /** Stage at most one prepared start for a trusted companion without depending on that companion. */
-function registerPrepared(pi: ExtensionAPI): () => void {
+function registerPrepared(pi: ExtensionAPI) {
 	let sessionId: string | undefined;
 	let pending: PreparedDelegation | undefined;
 	let unsubscribe: (() => void) | undefined;
@@ -2479,13 +2517,14 @@ function registerPrepared(pi: ExtensionAPI): () => void {
 		unsubscribe?.();
 		unsubscribe = pi.events.on(PREPARED_CHANNEL, receive);
 	});
-	pi.on("session_tree", clearPending);
-	return () => {
+	// Keep the event listener for branch changes, but detach it when the session ends.
+	const shutdown = () => {
 		unsubscribe?.();
 		unsubscribe = undefined;
 		sessionId = undefined;
 		clearPending();
 	};
+	return { clearPending, shutdown };
 }
 
 /** Register the explicit manager decisions that resume or close a paused delegation. */
@@ -2584,23 +2623,41 @@ function registerStatus(pi: ExtensionAPI): void {
 	});
 }
 
+/** A worker and its latest reports belong to the branch that supplied their context. */
+async function discardWorkerState(): Promise<void> {
+	const job = activeJob;
+	activeJob = undefined;
+	lastSnapshot = undefined;
+	latestRoleSnapshots.clear();
+	reportedUsage = undefined;
+	if (job) await job.dispose();
+}
+
 /** Register only in the parent process and clean every live child when the session shuts down. */
 export default function taskDispatcher(pi: ExtensionAPI): void {
 	if (process.env[WORKER_ENV]) return;
 	for (const role of ROLES) registerDelegate(pi, role);
 	registerControl(pi);
 	registerStatus(pi);
-	const clearPrepared = typeof pi.events?.on === "function" && typeof pi.setActiveTools === "function" ? registerPrepared(pi) : undefined;
+	const prepared = typeof pi.events?.on === "function" && typeof pi.setActiveTools === "function" ? registerPrepared(pi) : undefined;
 	pi.on("tool_call", (event) => activeJob
 		? activeJob.authorizeNestedToolCall(event.parentToolCallId, event.toolName)
 		: revokedExecutorDecision(event.parentToolCallId, event.toolName));
+	// A successful /tree switch must not let a sibling resume work or inspect the previous branch's status.
+	pi.on("session_tree", async (_event, ctx) => {
+		try {
+			prepared?.clearPending();
+		} finally {
+			await discardWorkerState();
+			if (ctx.hasUI) ctx.ui.setStatus(WIDGET_ID, undefined);
+		}
+	});
 	pi.on("session_shutdown", async () => {
 		try {
-			clearPrepared?.();
+			prepared?.shutdown();
 		} finally {
 			// Withdrawing an optional tool must not prevent the live worker from being disposed.
-			if (activeJob) await activeJob.dispose();
-			activeJob = undefined;
+			await discardWorkerState();
 			revokedExecutorRoots.clear();
 			revokedExecutorGuardSaturated = false;
 		}

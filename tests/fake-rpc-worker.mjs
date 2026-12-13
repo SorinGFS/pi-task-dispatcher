@@ -127,6 +127,7 @@ async function validateFirstPrompt() {
 			|| !nativeCodemodeSource.includes('createCodemodeExtension({ mode: "only" })')
 			|| !nativeCodemodeSource.includes('from "@earendil-works/pi-coding-agent"')
 			|| proxyNames.join(",") !== "read"
+			|| proxyConfiguration.tools[0].outputSchema?.type !== "object"
 		) {
 			throw new Error("native codemode-only extension or selected proxy visibility was incorrect");
 		}
@@ -313,8 +314,14 @@ await observe({ kind: "worker-start", pid: process.pid });
 await readStrictJsonl(process.stdin, async (line) => {
 	if (!line.trim()) return;
 	const command = JSON.parse(line);
-	if (command.type === "set_auto_compaction") {
-		send({ type: "response", id: command.id, command: command.type, success: true });
+	// Report effective worker settings independently of the requested CLI arguments.
+	if (command.type === "get_state") {
+		const [provider, id] = process.argv[process.argv.indexOf("--model") + 1].split("/");
+		const thinkingLevel = scenario === "clamped" ? "low" : process.argv[process.argv.indexOf("--thinking") + 1];
+		send({ type: "response", id: command.id, command: command.type, success: true, data: {
+			model: { provider, id: scenario === "wrong-model" ? "unexpected" : id },
+			thinkingLevel, autoCompactionEnabled: scenario !== "disabled-compaction",
+		} });
 		return;
 	}
 	if (command.type === "get_session_stats") {

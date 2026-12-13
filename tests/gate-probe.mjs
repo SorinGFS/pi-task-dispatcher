@@ -20,7 +20,8 @@ let handlers = new Map();
 /** Resolve the managed Pi package and CLI without embedding a machine-specific installation path. */
 async function resolvePiRuntime() {
 	const installRoot = process.env.PI_MANAGED_INSTALL_ROOT ?? path.join(homedir(), ".pi", "agent", "install");
-	const version = (await readFile(path.join(installRoot, "current-version"), "utf8")).trim();
+	const version = process.env.PI_TASK_DISPATCHER_TEST_VERSION ?? (await readFile(path.join(installRoot, "current-version"), "utf8")).trim();
+	if (!/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version)) throw new Error("Expected an installed Pi release version.");
 	const packageRoot = path.join(installRoot, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent");
 	const packageJson = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
 	const declaredBin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.pi;
@@ -138,7 +139,8 @@ try {
 		},
 		async executeTool(name, args, options) {
 			managerCalls.push({ name, args });
-			if (name !== "read") {
+			// The probe never needs a real project file, even if a model requests one.
+			if (name !== "read" || args.path !== readProbePath) {
 				return { toolCall: { id: "gate-denied", name, arguments: args }, isError: true, result: { content: [{ type: "text", text: `Unexpected manager tool: ${name}` }], details: undefined } };
 			}
 			options?.onUpdate?.({ content: [{ type: "text", text: "manager read in progress" }], details: undefined });

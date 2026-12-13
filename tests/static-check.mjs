@@ -40,7 +40,7 @@ for (const required of [
 	"without an enforced IPC boundary",
 	"--no-extensions",
 	"ctx.abort()",
-	"set_auto_compaction",
+	"get_state",
 	"get_session_stats",
 	"renderResult",
 	"truncateToVisualLines",
@@ -73,19 +73,23 @@ for (const required of [
 
 // Keep the public selection policy aligned across prompt metadata and role documentation.
 for (const [name, text] of [["source", source], ["README", readme]]) {
-	for (const required of [/without losing material context/i, /independent(?:ly)? review/i, /material benefit/i, /conversation history.*user intent.*specialized terminology.*unresolved design state.*manager-owned integration/i, /unless another governing instruction requires delegation/i]) {
+	for (const required of [/delegate bounded, separable work by default/i, /transfer the material context.*independently review/i, /lose accuracy in a handoff/i, /delegate a supporting check instead/i, /handle trivial tasks directly/i]) {
 		if (!required.test(text)) throw new Error(`${name} is missing delegation policy: ${required}`);
 	}
 	if (/instead of (?:having the orchestrator |)perform(?:ing)? (?:it|that work) directly|orchestrator does not perform (?:that |the )?work directly/i.test(text)) {
 		throw new Error(`${name} restores mandatory delegation fallback wording.`);
 	}
 }
-if (!source.includes("...DELEGATION_SELECTION_GUIDELINES") || !/only after the delegation eligibility gate passes and no specialized worker role applies/i.test(source)) {
+if (!source.includes("...DELEGATION_SELECTION_GUIDELINES") || !/delegate_assistant for other bounded work/i.test(source)) {
 	throw new Error("Role tools must share the eligibility guidance and conditional assistant fallback.");
 }
-if (!/Only after that gate passes, choose a worker role/i.test(readme)) throw new Error("README must select a worker role after eligibility.");
+if (/only after the delegation eligibility gate passes|delegation must provide material benefit/i.test(source + readme)) {
+	throw new Error("The former opt-in gate conflicts with the delegation default.");
+}
 
-if (packageJson.version !== "3.4.0") throw new Error(`Expected release version 3.4.0, found ${packageJson.version}`);
+// Worker launch must not write Pi's global compaction preference.
+if (source.includes("set_auto_compaction")) throw new Error("Worker launch mutates Pi settings.");
+if (packageJson.version !== "3.5.0") throw new Error(`Expected release version 3.5.0, found ${packageJson.version}`);
 // Keep test-side RPC framing independent from readline's broader line-separator behavior.
 for (const [name, reader] of [["fake RPC worker", fakeRpcWorker], ["gate probe", gateProbe]]) {
 	if (reader.includes("node:readline")) throw new Error(`${name} still imports node:readline.`);

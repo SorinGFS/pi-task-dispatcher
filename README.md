@@ -4,6 +4,16 @@ Supervised mechanical, assistant, engineering, and media-design delegations for 
 
 Each delegation runs in an isolated, in-memory Pi RPC session. After every cohesive tool batch, a worker-side gate stops execution at a safe boundary and returns a bounded state report. The manager can then inspect the result and explicitly continue, revise, compact, checkpoint, cancel, or take over.
 
+## 3.5.0 compatibility notes
+
+The manager now delegates separable work by default while retaining the accuracy safeguard introduced in 3.3. Trusted companions can still use one-use tickets (3.4). Neither a companion nor a workflow is required. The role and control arguments are unchanged.
+
+- **Worker startup:** the dispatcher checks the RPC worker's actual model and reports its effective thinking level. Pi can adjust a requested level to suit the model. A model mismatch or disabled automatic compaction stops launch before the task is sent. The dispatcher no longer writes the user's compaction preference.
+- **Tool grants:** use exact registered names, not codemode lookup aliases, wildcards, comma lists or CLI modifiers. If a selected tool is available only through scripts, include active `codemode` too. A pending namespace is not a grant. If Pi still reports a namespace as connecting at launch, retry after registration.
+- **Branch changes:** checkpoint a paused job before navigating with `/tree` if you need its report. Navigation disposes the worker, clears live status and discards pending tickets. Returning to the original branch does not resurrect the process.
+
+The native codemode and proxy gate was exercised with the Pi 1.9.1 and 1.10.0 Node CLIs and a scripted local provider. Pi 1.9.0 was reviewed through release notes, not run.
+
 ## Features
 
 - **Four worker roles:** prescribed mechanical execution, fallback assistant work, broader engineering, and media design.
@@ -15,11 +25,12 @@ Each delegation runs in an isolated, in-memory Pi RPC session. After every cohes
 - **Formula-owned budgets:** the manager supplies semantic workload units, while the dispatcher calculates turn and time ceilings from workload, role, and delegated-model limits.
 - **Context insight:** boundary reports include worker context usage, compactions, turns, elapsed time, action counts, and recommendations.
 - **Recoverable reports:** the complete action ledger and worker text remain in structured tool details; bounded model-facing text retains recent actions plus both the beginning and ending of long reports.
-- **Deterministic UI:** tool renderers display task, current activity, elapsed time, context pressure, and terminal success/failure colors. Pi's footer retains the latest state of every role invoked in the session.
+- **Deterministic UI:** tool renderers display task, current activity, elapsed time, context pressure, and terminal success/failure colors. Pi's footer retains the latest state of every invoked role until branch navigation or session teardown.
 
 ## Requirements
 
-- Pi 1.1.0 or later
+- Pi with RPC `get_state`, `agent_settled`, extension tool contexts, and native `createCodemodeExtension` for codemode jobs (see the tested versions above)
+- Automatic compaction enabled for the worker (Pi’s default)
 - Node.js 22.19.0 or later
 - One active, authenticated Pi model; optional role-specific models must also be available and authenticated
 
@@ -38,7 +49,7 @@ pi install npm:pi-task-dispatcher
 | Tool | Responsibility |
 | --- | --- |
 | `delegate_mechanical` | Execute prescribed work whose method and expected result are already known. |
-| `delegate_assistant` | Perform bounded, self-contained work that benefits from delegation when no specialized worker role applies. |
+| `delegate_assistant` | Perform bounded, self-contained work when no specialized worker role applies. |
 | `delegate_engineering` | Investigate or implement uncertain, cross-component, or technically intensive work. |
 | `delegate_designer` | Create or edit image assets and process image, video, or audio files with available tools. |
 | `delegate_control` | Apply one explicit manager decision to a paused delegation. |
@@ -48,14 +59,16 @@ Only one live delegation is currently permitted. A terminal delegation may be in
 
 ## Choosing a role
 
-First assess delegation eligibility: a bounded subtask must be transferable without losing material context, its result must be independently reviewable, and delegation must provide material benefit. Benefits can include specialization, bounded isolation or execution, and independent investigation or verification. The manager may work directly when conversation history, user intent, specialized terminology, unresolved design state, or manager-owned integration outweigh delegation benefits, unless another governing instruction requires delegation.
+Delegate bounded, separable work by default when you can transfer the material context and independently review the result. Before starting substantial work, identify a useful investigation, implementation, or verification task and hand it off rather than doing it first yourself.
 
-Only after that gate passes, choose a worker role:
+Keep only the parts that need your judgment or would lose accuracy in a handoff. If the main decision needs conversation history, delegate a supporting check instead. Handle trivial tasks directly when coordination would outweigh the work. Respect explicit delegation constraints.
+
+For example, when a release decision depends on earlier discussions, the manager can retain that decision while an engineer checks API changes and a mechanic runs the agreed regression suite. Run those jobs in sequence. Do not invent a second review just to meet a quota. This is guidance for the manager, not an automatic scheduler.
 
 | Role | Selection rule |
 | --- | --- |
 | Mechanic | The method and expected result are known; execute exact steps. |
-| Assistant | When no specialized worker role applies, use `delegate_assistant` for the eligible subtask. |
+| Assistant | When no specialized worker role applies, use `delegate_assistant` for the bounded subtask. |
 | Engineer | The cause, design, or implementation path is uncertain or spans components. |
 | Designer | The requested result is an image, video, audio, or related media asset or transformation. |
 
@@ -71,7 +84,7 @@ Every role tool requires:
 - `tools`: the smallest exact capability grant selected from tools callable in the current manager context; this can include compatible extension-defined tools, but cannot include delegation tools or names unavailable through `ctx.executeTool()`—except active `codemode`, which is recreated child-locally;
 - `workload`: semantic estimates used by the deterministic budget formula.
 
-When `codemode` is active and delegated work materially benefits from JavaScript orchestration, batched/parallel/filtering of selected tools, or classifier/image models, include it in the delegated capability grant rather than reserving it for the manager. Also include each selected tool its script must call through the child proxy; otherwise omit `codemode`.
+When `codemode` is active and delegated work needs script-only tools or materially benefits from JavaScript orchestration, batched/parallel/filtering of selected tools, or classifier/image models, include it in the delegated capability grant rather than reserving it for the manager. Also include each selected tool its script must call through the child proxy; otherwise omit `codemode`.
 
 ```json
 {
@@ -101,9 +114,15 @@ Pi 1.2's `reachesTools` metadata exposes only the job's exact fixed grant for a 
 
 The current formula derives planned work turns from those units, applies a role factor and a bounded scale based on the selected delegated model's own context window, reserves two additional turns for synthesis or recovery, then derives active execution time from calculated turns plus expected long-running time. Administrative ceilings always win. Formula inputs and results are returned in every state report so they can be reviewed and recalculated. Time spent paused for manager deliberation does not consume the active execution budget.
 
+### Using pi-jsm-mcp-client alongside the dispatcher
+
+The manager owns the session journal. `jsm_recall` and `jsm_remember` are model-only tools, not worker capabilities. Recall the needed fields in the manager and pass the relevant facts in the task, not a handle the worker cannot resolve. Review the report before deciding what to preserve. If material context cannot be transferred accurately, keep the work with the manager.
+
+A callable MCP operation is a separate capability. When needed, grant its exact registered name and include `codemode` for script-only access. The worker does not start another MCP server or inherit the manager's inventory. Pi 1.9's `api()` can describe selected proxy contracts; Pi 1.10's pending namespaces do not widen the fixed grant.
+
 ## Prepared starts from a companion extension
 
-The optional prepared-start bridge is available in 3.4.0. Standalone use needs no companion, MCP server, or extra configuration. The regular role tools keep their existing arguments. In an active session, a trusted companion can stage an already authorized plan over Pi's local extension event bus:
+The optional prepared-start bridge was introduced in 3.4.0. Standalone use needs no companion, MCP server, or extra configuration. The regular role tools keep their existing arguments. In an active session, a trusted companion can stage an already authorized plan over Pi's local extension event bus:
 
 ```js
 let response;
@@ -127,7 +146,7 @@ pi.events.emit("pi-task-dispatcher:prepared:v1", {
 
 The reply is synchronous: `{ ok: true, ticket }` stages the plan; `{ ok: false, error }` rejects it. No reply means the bridge is not listening in this session. On success, give the manager the ticket to call `delegate_prepared({ ticket })`. It does not need to reproduce the plan. The tool is model-only and inactive by default. An accepted plan activates it for that ticket; it advertises only the plan's exact child tool list and checks the current callable grant again at launch. Prepared and ordinary jobs share the same budgets, supervision, reports, and `delegate_control` operations.
 
-The dispatcher snapshots one pending plan per session. A successful new preparation replaces it, and an attempt to start with a matching ticket consumes it even if launch fails. To discard it before use, emit on the same channel with `{ action: "revoke", sessionId, ticket, reply }`. Only the current ticket can be revoked; success replies with `{ ok: true }`. Revoke when the plan becomes stale or focus is turned off. Branch navigation, session replacement, and reload also discard pending plans. Unknown, replaced, and consumed tickets are rejected, never retried as ordinary delegations.
+The dispatcher snapshots one pending plan per session. A successful new preparation replaces it, and an attempt to start with a matching ticket consumes it even if launch fails. To discard it before use, emit on the same channel with `{ action: "revoke", sessionId, ticket, reply }`. Only the current ticket can be revoked; success replies with `{ ok: true }`. Revoke when the plan becomes stale or the companion stops using it. Branch navigation, session replacement, and reload also discard pending plans. Unknown, replaced, and consumed tickets are rejected, never retried as ordinary delegations.
 
 The event bus is for trusted extension code, not user or model text. Staging a plan does not grant authorization or bypass any dispatcher check.
 
@@ -193,7 +212,7 @@ After the first worker state, one unindented, dim footer status remains below Pi
 
 ## Worker compaction
 
-The dispatcher explicitly enables automatic compaction in every worker session. Pi's automatic compaction remains the overflow safety mechanism.
+The dispatcher checks `get_state.autoCompactionEnabled` instead of issuing `set_auto_compaction`. Even with `--no-session`, the setter can persist a global setting. Automatic compaction remains the worker’s overflow protection.
 
 The dispatcher also:
 
@@ -259,6 +278,8 @@ Process separation is not a security sandbox. Worker tools execute with the Pi h
 npm run check
 npm run test:gate
 ```
+
+Both checks use the current managed Pi install by default. Set `PI_TASK_DISPATCHER_TEST_VERSION` to select another already installed release without switching the active installation.
 
 `check` runs static release invariants and deterministic fake-RPC lifecycle and renderer scenarios. The fake child verifies standalone starts, optional prepared ticket activation and revocation, exact manager capability grants, extension-defined tools, built-in-name manager overrides, transitive-call confinement, codemode-only loading, proxy streaming/results/usage stripping, images and structured content, concurrent manager execution, nonce/name/replay/paused-request rejection, continuation revalidation, cancellation, child-exit/session-shutdown cleanup, pause/resume, output-limit recovery, presentation compaction, and existing fail-closed lifecycle paths without a model request.
 
